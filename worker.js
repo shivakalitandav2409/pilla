@@ -1607,9 +1607,9 @@ export default {
           }
         }
 
-        // If live questions are unavailable (e.g. portal date window restricted or offline demo):
-        // Provide authorized curriculum examination questions with teacher answer key
-        if (!questions.length) {
+        // Only use hardcoded HAR questions for the offline DEMO123 account.
+        // For real portal users, return empty questions + liveMessage when live questions are unavailable.
+        if (!questions.length && user.username === 'DEMO123') {
           questions = fallbackQuestions.map(q => {
             const resolvedKey = typeof getMasterAnswerKey === 'function'
               ? getMasterAnswerKey(q.qid, q.text, q.answers)
@@ -1619,9 +1619,14 @@ export default {
               correctAnswerId: resolvedKey || q.correctAnswerId || null
             };
           });
-          source = user.username === 'DEMO123' ? 'har' : 'authorized-questions';
+          source = 'har';
           DB.liveQuestionsByUser[username] = DB.liveQuestionsByUser[username] || {};
           DB.liveQuestionsByUser[username][examId] = questions;
+        } else if (!questions.length) {
+          source = 'live-unavailable';
+          if (!liveMessage) {
+            liveMessage = 'Live questions are currently unavailable on portal.vmedulife.com.';
+          }
         }
 
         return jsonResponse({
@@ -1699,7 +1704,7 @@ export default {
           : (DB.examQuestions || []);
         const rawQuestions = (Array.isArray(liveCached) && liveCached.length)
           ? liveCached
-          : fallbackQuestions;
+          : (user.username === 'DEMO123' ? fallbackQuestions : []);
         const questions = rawQuestions.map(q => {
           const resolvedKey = typeof getMasterAnswerKey === 'function'
             ? getMasterAnswerKey(q.qid, q.text, q.answers)
