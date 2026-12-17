@@ -236,21 +236,21 @@ const DB = {
 
 function getUserExams(username) {
   if (!DB.examsByUser[username]) {
-    DB.examsByUser[username] = JSON.parse(JSON.stringify(EXAMS));
+    DB.examsByUser[username] = username === 'DEMO123' ? JSON.parse(JSON.stringify(EXAMS)) : [];
   }
   return DB.examsByUser[username];
 }
 
 function getUserAssignments(username) {
   if (!DB.assignmentsByUser[username]) {
-    DB.assignmentsByUser[username] = JSON.parse(JSON.stringify(ASSIGNMENTS));
+    DB.assignmentsByUser[username] = username === 'DEMO123' ? JSON.parse(JSON.stringify(ASSIGNMENTS)) : [];
   }
   return DB.assignmentsByUser[username];
 }
 
-// Seed sessions for pre-configured users
+// Seed sessions only for DEMO123 sandbox; live accounts load real sessions from portal.vmedulife.com
 for (const [username, user] of Object.entries(DB.users)) {
-  DB.sessionsByUser[username] = seedSessionsForUser(user);
+  DB.sessionsByUser[username] = username === 'DEMO123' ? seedSessionsForUser(user) : [];
 }
 
 function computeMetrics(sessions) {
@@ -402,7 +402,7 @@ async function handleApi(req, res, url) {
 
       DB.users[username] = user;
       if (!DB.sessionsByUser[username]) {
-        DB.sessionsByUser[username] = seedSessionsForUser(user);
+        DB.sessionsByUser[username] = username === 'DEMO123' ? seedSessionsForUser(user) : [];
       }
     } else if (DB.users[username] && DB.users[username].password === password) {
       // B. Fallback to cached/pre-seeded user if offline
@@ -462,8 +462,11 @@ async function handleApi(req, res, url) {
     return send(res, 401, { detail: 'Unauthorized' });
   }
 
-  const user = DB.users[username] || DB.users['DEMO123'];
-  const userSessions = DB.sessionsByUser[username] || DB.sessionsByUser['DEMO123'];
+  const user = DB.users[username];
+  if (!user) {
+    return send(res, 401, { detail: 'Session expired or user not loaded. Please sign in again.' });
+  }
+  const userSessions = DB.sessionsByUser[username] || [];
 
   // Helper: ensure live student sessions are loaded (skip DEMO123; refresh on 60s TTL)
   async function ensureLiveSessions(force = false) {
@@ -474,20 +477,25 @@ async function handleApi(req, res, url) {
         const batchInput = (Array.isArray(user.batchIds) && user.batchIds.length)
           ? user.batchIds
           : (user.buid || 70134);
+        const nowMs = Date.now();
+        const startDate = new Date(nowMs - 365 * 86400000).toISOString().slice(0, 10);
+        const endDate = new Date(nowMs + 90 * 86400000).toISOString().slice(0, 10);
         const liveRes = await vmeduLive.getLiveStudentSessions(
           user.stuid,
           user.sid,
           user.groupid,
           batchInput,
           user.acayr || 12,
-          '2026-06-01',
-          '2026-12-31'
+          startDate,
+          endDate
         );
-        if (liveRes && liveRes.items && liveRes.items.length) {
+        if (liveRes && Array.isArray(liveRes.items)) {
           DB.sessionsByUser[username] = liveRes.items;
           user._liveLoaded = true;
           user._liveLoadedAt = Date.now();
           user._liveMetrics = liveRes.metrics;
+          user._liveSyncStatus = liveRes.items.length ? 'live' : 'empty';
+          user._liveSyncError = null;
 
           // dynamically populate subjects from real class sessions
           const liveSubjs = {};
@@ -505,9 +513,16 @@ async function handleApi(req, res, url) {
               };
             }
           });
-          user.subjects = Object.values(liveSubjs);
+          if (Object.keys(liveSubjs).length) {
+            user.subjects = Object.values(liveSubjs);
+          }
+        } else {
+          user._liveSyncStatus = 'error';
+          user._liveSyncError = 'Portal returned no session data.';
         }
       } catch (err) {
+        user._liveSyncStatus = 'error';
+        user._liveSyncError = err.message;
         console.warn('[Live Sync] Failed to fetch live sessions:', err.message);
       }
     }
@@ -646,17 +661,22 @@ async function handleApi(req, res, url) {
     });
   }
 
-  // 8. Get Assignments (Live Portal DB with HAR fallback)
+  // 8. Get Assignments (Live Portal DB; HAR only for DEMO123)
   if (route === '/api/getAssignments' && (req.method === 'POST' || req.method === 'GET')) {
-    let source = 'har';
+    let source = user.username === 'DEMO123' ? 'har' : (DB.assignmentsByUser[username]?.length ? 'live-cache' : 'live-error');
+    let liveError = null;
     if (vmeduLive && typeof vmeduLive.getLiveStudentAssignments === 'function' && user.username !== 'DEMO123') {
       try {
         const liveAss = await vmeduLive.getLiveStudentAssignments(user);
         if (liveAss && Array.isArray(liveAss.assignments)) {
           DB.assignmentsByUser[username] = liveAss.assignments;
           source = 'live';
+        } else {
+          liveError = 'Live portal returned empty/null assignments response.';
         }
-      } catch {}
+      } catch (err) {
+        liveError = err.message;
+      }
     }
 
     const items = getUserAssignments(username);
@@ -667,6 +687,7 @@ async function handleApi(req, res, url) {
       pending_count: pending,
       completed_count: completed,
       source,
+      liveError: liveError || undefined,
       assignments: items
     });
   }
@@ -899,15 +920,20 @@ async function handleApi(req, res, url) {
   // 8.1c Continuous Assignment Sync Verification
   if ((route === '/api/assignment/sync-status' || route === '/api/student/assignments/sync-status') && (req.method === 'GET' || req.method === 'POST')) {
     const checkedAt = new Date().toISOString();
-    let source = user.username === 'DEMO123' ? 'simulated' : 'har';
+    let source = user.username === 'DEMO123' ? 'simulated' : (DB.assignmentsByUser[username]?.length ? 'live-cache' : 'live-error');
+    let liveError = null;
     if (vmeduLive && typeof vmeduLive.getLiveStudentAssignments === 'function' && user.username !== 'DEMO123') {
       try {
         const liveAss = await vmeduLive.getLiveStudentAssignments(user);
         if (liveAss && Array.isArray(liveAss.assignments)) {
           DB.assignmentsByUser[username] = liveAss.assignments;
           source = 'live';
+        } else {
+          liveError = 'Live portal returned empty/null assignments response.';
         }
-      } catch {}
+      } catch (err) {
+        liveError = err.message;
+      }
     }
 
     const items = getUserAssignments(username);
@@ -946,34 +972,41 @@ async function handleApi(req, res, url) {
 
   // 8.2 Student Assignments (GET / POST compatibility)
   if ((route === '/api/student/assignments') && (req.method === 'GET' || req.method === 'POST')) {
-    let source = 'har';
+    let source = user.username === 'DEMO123' ? 'har' : (DB.assignmentsByUser[username]?.length ? 'live-cache' : 'live-error');
+    let liveError = null;
     if (vmeduLive && typeof vmeduLive.getLiveStudentAssignments === 'function' && user.username !== 'DEMO123') {
       try {
         const liveAss = await vmeduLive.getLiveStudentAssignments(user);
         if (liveAss && Array.isArray(liveAss.assignments)) {
           DB.assignmentsByUser[username] = liveAss.assignments;
           source = 'live';
+        } else {
+          liveError = 'Live portal returned empty/null assignments response.';
         }
-      } catch {}
+      } catch (err) {
+        liveError = err.message;
+      }
     }
     const items = getUserAssignments(username);
     const pending = items.filter(x => x.status === 'Pending').length;
     return send(res, 200, {
       success: true,
       source,
+      liveError: liveError || undefined,
       data: items,
       assignments: items,
       pendingCount: pending
     });
   }
 
-  // 9. Get Exams (Live Portal DB with HAR fallback)
+  // 9. Get Exams (Live Portal DB; HAR only for DEMO123)
   if (route === '/api/getExams' && (req.method === 'POST' || req.method === 'GET')) {
-    let source = 'har';
+    let source = user.username === 'DEMO123' ? 'har' : (DB.examsByUser[username]?.length ? 'live-cache' : 'live-error');
+    let liveError = null;
     if (vmeduLive && typeof vmeduLive.getLiveStudentExams === 'function' && user.username !== 'DEMO123') {
       try {
         const liveEx = await vmeduLive.getLiveStudentExams(user);
-        if (liveEx && Array.isArray(liveEx.exams) && liveEx.exams.length) {
+        if (liveEx && Array.isArray(liveEx.exams)) {
           const savedAnsMap = DB.liveSubmittedAnswersByUser[username] || {};
           const savedScoresMap = (DB.liveScoresByUser && DB.liveScoresByUser[username]) || {};
           DB.examsByUser[username] = liveEx.exams.map(e => {
@@ -991,8 +1024,12 @@ async function handleApi(req, res, url) {
             return e;
           });
           source = 'live';
+        } else {
+          liveError = 'Live portal returned empty/null exams response.';
         }
-      } catch {}
+      } catch (err) {
+        liveError = err.message;
+      }
     }
 
     const items = getUserExams(username);
@@ -1003,6 +1040,7 @@ async function handleApi(req, res, url) {
       pending_count: pending,
       completed_count: completed,
       source,
+      liveError: liveError || undefined,
       exams: items
     });
   }

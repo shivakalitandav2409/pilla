@@ -234,20 +234,20 @@ const DB = {
 
 function getUserExams(username) {
   if (!DB.examsByUser[username]) {
-    DB.examsByUser[username] = JSON.parse(JSON.stringify(EXAMS));
+    DB.examsByUser[username] = username === 'DEMO123' ? JSON.parse(JSON.stringify(EXAMS)) : [];
   }
   return DB.examsByUser[username];
 }
 
 function getUserAssignments(username) {
   if (!DB.assignmentsByUser[username]) {
-    DB.assignmentsByUser[username] = JSON.parse(JSON.stringify(ASSIGNMENTS));
+    DB.assignmentsByUser[username] = username === 'DEMO123' ? JSON.parse(JSON.stringify(ASSIGNMENTS)) : [];
   }
   return DB.assignmentsByUser[username];
 }
 
 for (const [username, user] of Object.entries(DB.users)) {
-  DB.sessionsByUser[username] = seedSessionsForUser(user);
+  DB.sessionsByUser[username] = username === 'DEMO123' ? seedSessionsForUser(user) : [];
 }
 
 function computeMetrics(sessions) {
@@ -1446,7 +1446,7 @@ export default {
 
           DB.users[username] = user;
           if (!DB.sessionsByUser[username]) {
-            DB.sessionsByUser[username] = seedSessionsForUser(user);
+            DB.sessionsByUser[username] = username === 'DEMO123' ? seedSessionsForUser(user) : [];
           }
         } else if (DB.users[username] && DB.users[username].password === password) {
           // 2. Fallback to cached/pre-seeded account
@@ -1498,8 +1498,11 @@ export default {
         return jsonResponse({ detail: 'Unauthorized' }, 401);
       }
 
-      const user = DB.users[username] || DB.users['DEMO123'];
-      const userSessions = DB.sessionsByUser[username] || DB.sessionsByUser['DEMO123'];
+      const user = DB.users[username];
+      if (!user) {
+        return jsonResponse({ detail: 'Session expired or user not loaded. Please sign in again.' }, 401);
+      }
+      const userSessions = DB.sessionsByUser[username] || [];
 
       async function ensureLiveSessions(force = false) {
         if (user.username === 'DEMO123') return;
@@ -1509,20 +1512,25 @@ export default {
             const batchInput = (Array.isArray(user.batchIds) && user.batchIds.length)
               ? user.batchIds
               : (user.buid || 70134);
+            const nowMs = Date.now();
+            const startDate = new Date(nowMs - 365 * 86400000).toISOString().slice(0, 10);
+            const endDate = new Date(nowMs + 90 * 86400000).toISOString().slice(0, 10);
             const liveRes = await getLiveStudentSessions(
               user.stuid,
               user.sid,
               user.groupid,
               batchInput,
               user.acayr || 12,
-              '2026-06-01',
-              '2026-12-31'
+              startDate,
+              endDate
             );
-            if (liveRes && liveRes.items && liveRes.items.length) {
+            if (liveRes && Array.isArray(liveRes.items)) {
               DB.sessionsByUser[username] = liveRes.items;
               user._liveLoaded = true;
               user._liveLoadedAt = Date.now();
               user._liveMetrics = liveRes.metrics;
+              user._liveSyncStatus = liveRes.items.length ? 'live' : 'empty';
+              user._liveSyncError = null;
 
               const liveSubjs = {};
               liveRes.items.forEach(s => {
@@ -1539,10 +1547,16 @@ export default {
                   };
                 }
               });
-              user.subjects = Object.values(liveSubjs);
+              if (Object.keys(liveSubjs).length) {
+                user.subjects = Object.values(liveSubjs);
+              }
+            } else {
+              user._liveSyncStatus = 'error';
+              user._liveSyncError = 'Portal returned no session data.';
             }
           } catch (err) {
-            // fallback gracefully
+            user._liveSyncStatus = 'error';
+            user._liveSyncError = err.message;
           }
         }
       }
@@ -1652,15 +1666,20 @@ export default {
       }
 
       if (route === '/api/getAssignments' && (request.method === 'POST' || request.method === 'GET')) {
-        let source = 'har';
+        let source = user.username === 'DEMO123' ? 'har' : (DB.assignmentsByUser[username]?.length ? 'live-cache' : 'live-error');
+        let liveError = null;
         if (user.username !== 'DEMO123') {
           try {
             const liveAss = await getLiveStudentAssignments(user);
             if (liveAss && Array.isArray(liveAss.assignments)) {
               DB.assignmentsByUser[username] = liveAss.assignments;
               source = 'live';
+            } else {
+              liveError = 'Live portal returned empty/null assignments response.';
             }
-          } catch {}
+          } catch (err) {
+            liveError = err.message;
+          }
         }
 
         const items = getUserAssignments(username);
@@ -1669,6 +1688,7 @@ export default {
           pending_count: items.filter(a => a.status === 'Pending').length,
           completed_count: items.filter(a => a.status === 'Completed').length,
           source,
+          liveError: liveError || undefined,
           assignments: items
         });
       }
@@ -1875,15 +1895,20 @@ export default {
 
       if ((route === '/api/assignment/sync-status' || route === '/api/student/assignments/sync-status') && (request.method === 'GET' || request.method === 'POST')) {
         const checkedAt = new Date().toISOString();
-        let source = user.username === 'DEMO123' ? 'simulated' : 'har';
+        let source = user.username === 'DEMO123' ? 'simulated' : (DB.assignmentsByUser[username]?.length ? 'live-cache' : 'live-error');
+        let liveError = null;
         if (user.username !== 'DEMO123') {
           try {
             const liveAss = await getLiveStudentAssignments(user);
             if (liveAss && Array.isArray(liveAss.assignments)) {
               DB.assignmentsByUser[username] = liveAss.assignments;
               source = 'live';
+            } else {
+              liveError = 'Live portal returned empty/null assignments response.';
             }
-          } catch {}
+          } catch (err) {
+            liveError = err.message;
+          }
         }
 
         const items = getUserAssignments(username);
@@ -1921,21 +1946,27 @@ export default {
       }
 
       if ((route === '/api/student/assignments') && (request.method === 'GET' || request.method === 'POST')) {
-        let source = 'har';
+        let source = user.username === 'DEMO123' ? 'har' : (DB.assignmentsByUser[username]?.length ? 'live-cache' : 'live-error');
+        let liveError = null;
         if (user.username !== 'DEMO123') {
           try {
             const liveAss = await getLiveStudentAssignments(user);
             if (liveAss && Array.isArray(liveAss.assignments)) {
               DB.assignmentsByUser[username] = liveAss.assignments;
               source = 'live';
+            } else {
+              liveError = 'Live portal returned empty/null assignments response.';
             }
-          } catch {}
+          } catch (err) {
+            liveError = err.message;
+          }
         }
         const items = getUserAssignments(username);
         const pending = items.filter(x => x.status === 'Pending').length;
         return jsonResponse({
           success: true,
           source,
+          liveError: liveError || undefined,
           data: items,
           assignments: items,
           pendingCount: pending
@@ -1943,11 +1974,12 @@ export default {
       }
 
       if (route === '/api/getExams' && (request.method === 'POST' || request.method === 'GET')) {
-        let source = 'har';
+        let source = user.username === 'DEMO123' ? 'har' : (DB.examsByUser[username]?.length ? 'live-cache' : 'live-error');
+        let liveError = null;
         if (user.username !== 'DEMO123') {
           try {
             const liveEx = await getLiveStudentExams(user);
-            if (liveEx && Array.isArray(liveEx.exams) && liveEx.exams.length) {
+            if (liveEx && Array.isArray(liveEx.exams)) {
               const savedAnsMap = DB.liveSubmittedAnswersByUser[username] || {};
               const savedScoresMap = (DB.liveScoresByUser && DB.liveScoresByUser[username]) || {};
               DB.examsByUser[username] = liveEx.exams.map(e => {
@@ -1965,8 +1997,12 @@ export default {
                 return e;
               });
               source = 'live';
+            } else {
+              liveError = 'Live portal returned empty/null exams response.';
             }
-          } catch {}
+          } catch (err) {
+            liveError = err.message;
+          }
         }
 
         const items = getUserExams(username);
@@ -1975,6 +2011,7 @@ export default {
           pending_count: items.filter(e => e.completionStatus === '0').length,
           completed_count: items.filter(e => e.completionStatus === '1').length,
           source,
+          liveError: liveError || undefined,
           exams: items
         });
       }
