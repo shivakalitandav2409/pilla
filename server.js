@@ -480,15 +480,20 @@ async function handleApi(req, res, url) {
         const nowMs = Date.now();
         const startDate = new Date(nowMs - 365 * 86400000).toISOString().slice(0, 10);
         const endDate = new Date(nowMs + 90 * 86400000).toISOString().slice(0, 10);
-        const liveRes = await vmeduLive.getLiveStudentSessions(
-          user.stuid,
-          user.sid,
-          user.groupid,
-          batchInput,
-          user.acayr || 12,
-          startDate,
-          endDate
-        );
+        let liveRes = typeof vmeduLive.getLiveLearnerSessions === 'function'
+          ? await vmeduLive.getLiveLearnerSessions(user, startDate, endDate)
+          : null;
+        if (!liveRes || !Array.isArray(liveRes.items)) {
+          liveRes = await vmeduLive.getLiveStudentSessions(
+            user.stuid,
+            user.sid,
+            user.groupid,
+            batchInput,
+            user.acayr || 12,
+            startDate,
+            endDate
+          );
+        }
         if (liveRes && Array.isArray(liveRes.items)) {
           DB.sessionsByUser[username] = liveRes.items;
           user._liveLoaded = true;

@@ -449,6 +449,148 @@ async function fetchGroupTimetable(sid, groupId, acayr, startDate, endDate) {
   return data;
 }
 
+async function getLiveLearnerSessions(user, startDate, endDate) {
+  if (!user || !user.stuid || user.username === 'DEMO123') return null;
+  let token = await getLearnerAuthToken(user);
+  if (!token) return null;
+
+  const nowMs = Date.now();
+  const safeStart = startDate || new Date(nowMs - 365 * 86400000).toISOString().slice(0, 10);
+  const safeEnd = endDate || new Date(nowMs + 90 * 86400000).toISOString().slice(0, 10);
+  const stuid = Number(user.stuid);
+  const sidStr = String(stuid);
+  const tokenParam = Buffer.from(JSON.stringify({
+    source: 'web',
+    uid: stuid,
+    email: user.email || '',
+    role: 'learner'
+  })).toString('base64');
+
+  const sendReq = async (authTok) => {
+    const payload = {
+      iid: 987,
+      acayr: String(user.acayr || '12'),
+      studentId: stuid,
+      start_date: safeStart,
+      end_date: safeEnd,
+      InputUserId: stuid,
+      InputUserRole: 'learner',
+      deviceId: user.deviceId || '7880492072756295',
+      apiName: 'AcademicPlanning_getLearnerSessionDetails',
+      moduleName: 'academicPlanning'
+    };
+    const params = new URLSearchParams();
+    params.append('AcademicPlanning_getLearnerSessionDetails', 'true');
+    params.append('data', Buffer.from(JSON.stringify(payload)).toString('base64'));
+    params.append('tokenInputParameter', tokenParam);
+
+    const res = await fetch('https://portal.vmedulife.com/api/learner/academicPlanningDashboard.php', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Authorization': 'Basic ' + authTok,
+        'Origin': 'https://portal.vmedulife.com',
+        'Referer': 'https://portal.vmedulife.com/',
+        'User-Agent': 'Mozilla/5.0'
+      },
+      body: params.toString()
+    });
+    return safeJsonParse(await res.text());
+  };
+
+  let json = await sendReq(token);
+  if (!json || json.message === 'Unauthorized request.' || json.success === 'false' || json.success === false) {
+    token = await getLearnerAuthToken(user, true);
+    if (token) json = await sendReq(token);
+  }
+  if (!json || !json.data || typeof json.data !== 'object') return null;
+
+  const entries = Object.entries(json.data);
+  entries.sort((a, b) => {
+    const dateA = a[1].proposedDate || a[1].completionDate || '';
+    const dateB = b[1].proposedDate || b[1].completionDate || '';
+    if (dateA !== dateB) return dateA < dateB ? 1 : -1;
+    const timeA = a[1].startTimeRaw || '';
+    const timeB = b[1].startTimeRaw || '';
+    return timeA.localeCompare(timeB);
+  });
+
+  const items = [];
+  let presentCount = 0;
+  let absentCount = 0;
+  const subjectStats = {};
+  let sessionIndex = 0;
+
+  for (const [id, s] of entries) {
+    if (!s || typeof s !== 'object') continue;
+    let status = 'Unmarked';
+    if (String(s.completionStatus || '').toLowerCase() === 'completed') {
+      const apiStatus = String(s.attendanceStatus || '').trim();
+      if (apiStatus === 'Present' || apiStatus === 'Absent') {
+        status = apiStatus;
+      } else {
+        const absentList = typeof s.attendance === 'string'
+          ? s.attendance.split(',').map(x => x.trim()).filter(Boolean)
+          : (Array.isArray(s.attendance) ? s.attendance.map(String) : []);
+        status = absentList.includes(sidStr) ? 'Absent' : 'Present';
+      }
+      if (status === 'Present') presentCount++;
+      else if (status === 'Absent') absentCount++;
+    }
+
+    const date = s.proposedDate || s.completionDate || (s.startTime ? s.startTime.split('T')[0] : '');
+    const subjName = s.subjectName || 'Unknown Subject';
+    const subjId = Number(s.subjectId) || 0;
+    const isLab = (Number(s.batchId) || 0) > 0;
+    const subjType = s.subjectType || (isLab ? 'Practical' : 'Theory');
+    const subjChoice = String(s.subjectChoice || 'regular').toLowerCase() === 'elective' ? 'Elective' : 'Regular';
+    const startStr = s.startReadable || (s.startTimeRaw ? String(s.startTimeRaw).slice(0, 5) : '09:30 AM');
+    const endStr = s.endReadable || (s.endTimeRaw ? String(s.endTimeRaw).slice(0, 5) : '10:20 AM');
+
+    if (status !== 'Unmarked') {
+      subjectStats[subjId] = subjectStats[subjId] || { subject_id: subjId, subject_name: subjName, present: 0, total: 0 };
+      subjectStats[subjId].total++;
+      if (status === 'Present') subjectStats[subjId].present++;
+    }
+
+    items.push({
+      session_index: sessionIndex++,
+      session_id: Number(s.sessionId || id),
+      subject_id: subjId,
+      date,
+      subject_name: `${subjName} ( ${subjType} | ${subjChoice} )`,
+      subject_display_name: `${subjName}(${s.subjectCode || ''}) ( ${subjType} | ${subjChoice} )`,
+      faculty_name: s.facultyName || s.ownerName || 'Faculty Staff',
+      attendance_status: status,
+      source_status: status,
+      simulated_status: null,
+      time_slot: `${startStr} - ${endStr}`,
+      updated_at: s.startTime || new Date().toISOString()
+    });
+  }
+
+  const totalCompleted = presentCount + absentCount;
+  const presentPct = totalCompleted > 0 ? Number(((presentCount / totalCompleted) * 100).toFixed(2)) : 0;
+  const absentPct = totalCompleted > 0 ? Number(((absentCount / totalCompleted) * 100).toFixed(2)) : 0;
+  const subjValues = Object.values(subjectStats);
+  const avgPct = subjValues.length > 0
+    ? Number((subjValues.reduce((acc, st) => acc + (st.total > 0 ? (st.present / st.total) * 100 : 0), 0) / subjValues.length).toFixed(2))
+    : presentPct;
+
+  return {
+    items,
+    metrics: {
+      present_count: presentCount,
+      absent_count: absentCount,
+      total_sessions: totalCompleted,
+      present_pct: presentPct,
+      absent_pct: absentPct,
+      average_pct: avgPct,
+      aggregate_percentage: presentPct
+    }
+  };
+}
+
 async function getLiveStudentSessions(studentId, sid, groupId, batchId, acayr, startDate, endDate) {
   const sessionsMap = await fetchGroupTimetable(sid, groupId, acayr, startDate, endDate);
   if (!sessionsMap) return null;
@@ -1515,15 +1657,18 @@ export default {
             const nowMs = Date.now();
             const startDate = new Date(nowMs - 365 * 86400000).toISOString().slice(0, 10);
             const endDate = new Date(nowMs + 90 * 86400000).toISOString().slice(0, 10);
-            const liveRes = await getLiveStudentSessions(
-              user.stuid,
-              user.sid,
-              user.groupid,
-              batchInput,
-              user.acayr || 12,
-              startDate,
-              endDate
-            );
+            let liveRes = await getLiveLearnerSessions(user, startDate, endDate);
+            if (!liveRes || !Array.isArray(liveRes.items)) {
+              liveRes = await getLiveStudentSessions(
+                user.stuid,
+                user.sid,
+                user.groupid,
+                batchInput,
+                user.acayr || 12,
+                startDate,
+                endDate
+              );
+            }
             if (liveRes && Array.isArray(liveRes.items)) {
               DB.sessionsByUser[username] = liveRes.items;
               user._liveLoaded = true;
