@@ -860,11 +860,116 @@ async function refreshPortalSessionTokens(user) {
   return false;
 }
 
-async function submitLiveAssignment(user, assignment, fileName, fileData, remarks = '') {
+async function deleteLiveAssignmentAttachment(user, assignment, attachmentName = '') {
   if (!user || !user.stuid || user.username === 'DEMO123') return { ok: false, upstream_status: 'simulated' };
   try {
     let token = await getLearnerAuthToken(user);
     if (!token) return { ok: false, upstream_status: 'simulated', error: 'No learner auth token' };
+    if (!user.syncToken || !user.rawStudentData) {
+      await refreshPortalSessionTokens(user);
+      token = user.learnerToken || token;
+    }
+
+    const paid = String(assignment.id || '');
+    const said = String(assignment.subId || '');
+    const assSid = String(assignment.sid || user.sid || '');
+    const stuId = String(user.stuid);
+    const attName = String(attachmentName || assignment.submitted_file || '');
+    if (!attName) {
+      return { ok: false, upstream_status: 'failed', error: 'No attachment name to remove' };
+    }
+
+    const sendDelete = async (authTok) => {
+      const params = new URLSearchParams();
+      params.append('removeStudentAttachment', 'true');
+      params.append('paid', paid);
+      params.append('said', said);
+      params.append('stuId', stuId);
+      params.append('sid', assSid);
+      params.append('attachment', attName);
+
+      const res = await fetch('https://portal.vmedulife.com/api/learner/assignments.php', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Authorization': 'Basic ' + authTok,
+          'Cookie': buildPortalCookieHeader(user, authTok),
+          'Origin': 'https://portal.vmedulife.com',
+          'Referer': 'https://portal.vmedulife.com/student/Assignments/UploadAttachmentResponse.php',
+          'User-Agent': 'Mozilla/5.0'
+        },
+        body: params.toString()
+      });
+      const text = await res.text();
+      return safeJsonParse(text) || { raw: text, httpStatus: res.status };
+    };
+
+    let json = await sendDelete(token);
+    if (!json || json.message === 'Unauthorized request.' || json.success === 'false' || json.success === false) {
+      await refreshPortalSessionTokens(user);
+      token = user.learnerToken || (await getLearnerAuthToken(user, true)) || token;
+      if (token) json = await sendDelete(token);
+    }
+    const ok = Boolean(json && (json.success === true || json.success === 'true' || json.status === 'success'));
+    return { ok, upstream_status: ok ? 'success' : 'failed', data: json, error: json && json.message };
+  } catch (err) {
+    return { ok: false, upstream_status: 'failed', error: err.message };
+  }
+}
+
+async function verifyAssignmentSync(user, aid, subId = '', expectedState = 'uploaded', expectedFile = '') {
+  const verifiedAt = new Date().toISOString();
+  if (!user || user.username === 'DEMO123') {
+    return { status: 'simulated', verifiedAt, remoteStatus: expectedState === 'deleted' ? 'Pending' : 'Completed', remoteFile: expectedFile || null, expectedFile: expectedFile || null };
+  }
+  try {
+    const liveAss = await getLiveStudentAssignments(user);
+    if (!liveAss || !Array.isArray(liveAss.assignments)) {
+      return { status: 'unreachable', verifiedAt, remoteStatus: null, remoteFile: null, expectedFile: expectedFile || null };
+    }
+    const match = (subId && liveAss.assignments.find(x => String(x.id) === String(aid) && String(x.subId || '') === String(subId)))
+      || liveAss.assignments.find(x => String(x.id) === String(aid));
+    if (!match) {
+      return { status: 'sync_mismatch', verifiedAt, remoteStatus: 'not_found', remoteFile: null, expectedFile: expectedFile || null, assignments: liveAss.assignments };
+    }
+
+    const remoteFile = match.submitted_file || null;
+    if (expectedState === 'deleted') {
+      const removed = match.status !== 'Completed' || !remoteFile || (expectedFile && !String(remoteFile).includes(expectedFile));
+      return {
+        status: removed ? 'verified_live' : 'sync_mismatch',
+        verifiedAt,
+        remoteStatus: match.status,
+        remoteFile,
+        expectedFile: null,
+        assignments: liveAss.assignments
+      };
+    }
+
+    const isCompleted = match.status === 'Completed' && Boolean(remoteFile);
+    const fileMatches = !expectedFile || String(remoteFile || '').toLowerCase().includes(String(expectedFile).toLowerCase());
+    return {
+      status: (isCompleted && fileMatches) ? 'verified_live' : 'sync_mismatch',
+      verifiedAt,
+      remoteStatus: match.status,
+      remoteFile,
+      expectedFile: expectedFile || null,
+      assignments: liveAss.assignments
+    };
+  } catch (err) {
+    return { status: 'unreachable', verifiedAt, error: err.message, remoteStatus: null, remoteFile: null, expectedFile: expectedFile || null };
+  }
+}
+
+async function submitLiveAssignment(user, assignment, fileName, fileData, remarks = '', options = {}) {
+  if (!user || !user.stuid || user.username === 'DEMO123') return { ok: false, upstream_status: 'simulated' };
+  try {
+    let token = await getLearnerAuthToken(user);
+    if (!token) return { ok: false, upstream_status: 'simulated', error: 'No learner auth token' };
+
+    if (options.replaceExisting && assignment.assignmentType !== 'exam' && assignment.pattern !== 'exam-api-upload' && assignment.submitted_file) {
+      await deleteLiveAssignmentAttachment(user, assignment, assignment.submitted_file).catch(() => null);
+    }
 
     const mimeMatch = String(fileData || '').match(/^data:([^;]+);base64,/i);
     const fileMime = (mimeMatch && mimeMatch[1]) || inferMimeType(fileName);
@@ -1008,5 +1113,7 @@ module.exports = {
   startLiveExam,
   submitLiveExam,
   getLiveStudentAssignments,
-  submitLiveAssignment
+  submitLiveAssignment,
+  deleteLiveAssignmentAttachment,
+  verifyAssignmentSync
 };

@@ -764,24 +764,81 @@ $$('#assSeg .seg-btn').forEach(btn => {
   });
 });
 
+let assignmentSyncTimer = null;
+
+function formatSyncBadge(syncInfo, isDemo) {
+  const st = syncInfo?.status || (isDemo ? 'simulated' : 'cached_har');
+  const timeStr = syncInfo?.verifiedAt ? new Date(syncInfo.verifiedAt).toLocaleTimeString() : '';
+  if (st === 'verified_live') {
+    return `<span class="ass-sync-badge" style="font-size:.74rem;font-weight:700;color:#34d399;background:rgba(16,185,129,0.14);padding:2px 8px;border-radius:6px;border:1px solid rgba(16,185,129,0.35);">✓ Verified Live${timeStr ? ` · ${esc(timeStr)}` : ''}</span>`;
+  }
+  if (st === 'portal_rejected') {
+    return `<span class="ass-sync-badge" style="font-size:.74rem;font-weight:700;color:#f87171;background:rgba(239,68,68,0.15);padding:2px 8px;border-radius:6px;border:1px solid rgba(239,68,68,0.4);">✗ Portal Rejected</span>`;
+  }
+  if (st === 'sync_mismatch') {
+    return `<span class="ass-sync-badge" style="font-size:.74rem;font-weight:700;color:#fbbf24;background:rgba(251,191,36,0.14);padding:2px 8px;border-radius:6px;border:1px solid rgba(251,191,36,0.35);">⚠️ Sync Mismatch</span>`;
+  }
+  if (st === 'simulated') {
+    return `<span class="ass-sync-badge" style="font-size:.74rem;font-weight:600;color:#93c5fd;background:rgba(59,130,246,0.14);padding:2px 8px;border-radius:6px;">🧪 Sandbox</span>`;
+  }
+  return `<span class="ass-sync-badge" style="font-size:.74rem;font-weight:600;color:var(--muted);background:rgba(255,255,255,0.06);padding:2px 8px;border-radius:6px;">● Cached</span>`;
+}
+
+async function verifyAssignmentsSync(manual = false) {
+  try {
+    const res = await apiPost('/api/assignment/sync-status', {});
+    if (Array.isArray(res.assignments)) {
+      state.assignments = res.assignments;
+      const pending = state.assignments.filter(a => a.status === 'Pending').length;
+      $('#sideAssBadge').textContent = pending || '';
+      renderAssignments($('#assSeg .seg-btn.active')?.dataset.filter || 'all');
+      if (manual) {
+        toast(`🔄 Sync verified (${res.source === 'live' ? 'Live VMeduLife Server' : res.source}) at ${new Date(res.checkedAt).toLocaleTimeString()}`);
+      }
+    }
+  } catch (err) {
+    if (manual) toast(err.message || 'Sync verification failed', true);
+  }
+}
+
+function startAssignmentSyncMonitor() {
+  if (assignmentSyncTimer) return;
+  assignmentSyncTimer = setInterval(() => {
+    const assView = document.getElementById('view-assignments');
+    if (assView && !assView.classList.contains('hidden')) {
+      verifyAssignmentsSync(false);
+    }
+  }, 30000);
+}
+
 function renderAssignments(filter = 'all') {
+  startAssignmentSyncMonitor();
   let list = state.assignments;
   if (filter !== 'all') {
     list = list.filter(a => a.status === filter);
   }
 
+  const syncToolbar = `
+    <div style="grid-column: 1 / -1; display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 12px; border-radius:10px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08);">
+      <span style="font-size:.82rem; color:var(--muted);">🔄 Continuous Live Server Sync Verification active (30s interval · Authorized Testing Mode)</span>
+      <button type="button" id="verifyAssSyncBtn" class="ass-resubmit-btn" style="padding:5px 12px; font-size:.78rem;">Verify Live Sync Now</button>
+    </div>
+  `;
+
   if (!list.length) {
-    $('#assignmentsList').innerHTML = `
+    $('#assignmentsList').innerHTML = syncToolbar + `
       <div class="card empty-card" style="grid-column: 1 / -1;">
         <span class="emoji">📝</span>
         <h2>No assignments found</h2>
         <p>You have no ${filter === 'all' ? '' : filter.toLowerCase()} coursework assignments.</p>
       </div>
     `;
+    document.getElementById('verifyAssSyncBtn')?.addEventListener('click', () => verifyAssignmentsSync(true));
     return;
   }
 
-  $('#assignmentsList').innerHTML = list.map(a => {
+  const isDemoUser = state.profile?.user === 'DEMO123';
+  $('#assignmentsList').innerHTML = syncToolbar + list.map(a => {
     const isComp = a.status === 'Completed';
     const todayStr = iso(new Date());
     const isPastDue = !isComp && Boolean(a.due_date && a.due_date < todayStr);
@@ -846,9 +903,12 @@ function renderAssignments(filter = 'all') {
                 <span>📅 Submitted On: ${esc(a.submitted_on || 'Recorded')}</span>
                 <span>⭐ Status: Evaluated & Recorded</span>
               </div>
-              <div class="ass-btn-row">
+              <div class="ass-btn-row" style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button class="ass-resubmit-btn" data-key="${esc(key)}">
-                  🔄 Re-submit File
+                  🔄 Replace File
+                </button>
+                <button class="ass-delete-btn" data-id="${a.id}" data-sub-id="${esc(a.subId || '')}" data-file="${esc(a.submitted_file || '')}" style="background:rgba(239,68,68,0.16);color:#f87171;border:1px solid rgba(239,68,68,0.4);padding:6px 12px;border-radius:8px;font-size:.8rem;font-weight:600;cursor:pointer;">
+                  🗑️ Delete
                 </button>
               </div>
               <div class="ass-upload-box hidden" id="assReBox_${esc(key)}" style="margin-top:8px;">
@@ -869,9 +929,12 @@ function renderAssignments(filter = 'all') {
         </div>
         <div class="ass-foot">
           <span class="muted" style="font-size:.82rem;">${esc(a.subject_type)} Coursework</span>
-          <span style="font-weight:600;font-size:.86rem;color:${isComp ? 'var(--green)' : 'var(--amber)'}">
-            ${isComp ? 'Verified Submission' : 'Action Required'}
-          </span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            ${formatSyncBadge(a.syncVerification, isDemoUser)}
+            <span style="font-weight:600;font-size:.86rem;color:${isComp ? 'var(--green)' : 'var(--amber)'}">
+              ${isComp ? 'Verified Submission' : 'Action Required'}
+            </span>
+          </div>
         </div>
       </div>
     `;
@@ -947,13 +1010,26 @@ function wireAssignmentInteractions() {
       };
       reader.onload = async () => {
         try {
+          const currentItem = state.assignments.find(a =>
+            subId ? (String(a.id) === String(id) && String(a.subId || '') === subId) : (String(a.id) === String(id))
+          );
           const res = await apiPost('/api/assignment/submit', {
             assignment_id: Number(id),
             sub_id: subId,
             file_name: file.name,
             file_data: reader.result,
-            remarks: 'Submitted via student portal'
+            remarks: 'Submitted via student portal',
+            replace_existing: currentItem?.status === 'Completed'
           });
+
+          if (res.ok === false || res.upstream_status === 'portal_rejected') {
+            if (Array.isArray(res.assignments) && res.assignments.length && state.profile?.user !== 'DEMO123') {
+              state.assignments = res.assignments;
+            }
+            toast(`✗ Live server rejected upload: ${res.error || res.message || 'Portal rejected'}`, true);
+            renderAssignments($('#assSeg .seg-btn.active')?.dataset.filter || 'all');
+            return;
+          }
 
           if (Array.isArray(res.assignments) && res.assignments.length && state.profile?.user !== 'DEMO123') {
             state.assignments = res.assignments;
@@ -965,6 +1041,7 @@ function wireAssignmentInteractions() {
               item.status = 'Completed';
               item.submitted_on = res.assignment?.submitted_on || iso(new Date());
               item.submitted_file = file.name;
+              item.syncVerification = res.syncVerification;
             }
           }
           delete selectedFiles[key];
@@ -973,8 +1050,15 @@ function wireAssignmentInteractions() {
 
           saveAssignmentLocally(id, file.name, iso(new Date()));
           renderDashboardTasks();
-          const syncNote = res.upstream_status === 'success' ? ' (Synced with Portal)' : res.upstream_status === 'portal_rejected' ? ' (Portal window expired)' : '';
-          toast(`✅ ${file.name} uploaded successfully${syncNote}!`);
+          const syncSt = res.syncVerification?.status;
+          const syncNote = syncSt === 'verified_live'
+            ? ' (Verified on Live Server ✓)'
+            : syncSt === 'sync_mismatch'
+              ? ' (Uploaded, Live Verification Mismatch ⚠️)'
+              : res.upstream_status === 'simulated'
+                ? ' (Sandbox)'
+                : '';
+          toast(`✅ ${file.name} uploaded${syncNote}!`);
           renderAssignments($('#assSeg .seg-btn.active')?.dataset.filter || 'all');
         } catch (err) {
           toast(err.message || 'Upload failed', true);
@@ -985,6 +1069,41 @@ function wireAssignmentInteractions() {
       reader.readAsDataURL(file);
     });
   });
+
+  // Delete attachment buttons
+  $$('.ass-delete-btn').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.id;
+      const subId = btn.dataset.subId || '';
+      const file = btn.dataset.file || '';
+      if (!confirm(`Delete uploaded attachment${file ? ` "${file}"` : ''}?`)) return;
+      btn.disabled = true;
+      btn.textContent = 'Deleting...';
+      try {
+        const res = await apiPost('/api/assignment/delete', {
+          assignment_id: Number(id),
+          sub_id: subId,
+          attachment: file
+        });
+        if (res.ok === false || res.upstream_status === 'portal_rejected') {
+          toast(`✗ Live server rejected deletion: ${res.error || 'Portal rejected'}`, true);
+        } else {
+          if (Array.isArray(res.assignments)) state.assignments = res.assignments;
+          const pending = state.assignments.filter(a => a.status === 'Pending').length;
+          $('#sideAssBadge').textContent = pending || '';
+          renderDashboardTasks();
+          toast('🗑️ Attachment deleted and verified.');
+        }
+        renderAssignments($('#assSeg .seg-btn.active')?.dataset.filter || 'all');
+      } catch (err) {
+        toast(err.message || 'Delete failed', true);
+        btn.disabled = false;
+        btn.textContent = '🗑️ Delete';
+      }
+    });
+  });
+
+  document.getElementById('verifyAssSyncBtn')?.addEventListener('click', () => verifyAssignmentsSync(true));
 
   // Re-submit buttons
   $$('.ass-resubmit-btn').forEach(btn => {
@@ -1276,32 +1395,42 @@ async function openQuizModal(examId, title, subj, isReview = false) {
         const alreadyStarted = Boolean(qData.isAutoSaved)
           || Boolean(qData.studentExamStartTime && qData.studentExamStartTime !== '0000-00-00 00:00:00')
           || Boolean(ex?.studentExamStartTime && ex.studentExamStartTime !== '0000-00-00 00:00:00');
+        let startRes = null;
         if (!alreadyStarted) {
-          try { await apiPost('/api/exam/start', { exam_id: examId, startTime: new Date().toISOString() }); } catch {}
+          try { startRes = await apiPost('/api/exam/start', { exam_id: examId, startTime: new Date().toISOString() }); } catch {}
+        }
+        if (startRes && startRes.windowBypassed) {
+          $('#quizSub').textContent = `${subj} · ⏰ Out-of-Window Attempt (Authorized Testing)`;
+        }
+        const autoBtn = document.getElementById('autoSolveQuizBtn');
+        if (autoBtn) {
+          autoBtn.disabled = false;
+          autoBtn.style.display = '';
         }
 
-        // Auto-fill: use teacher answer key or autosaved answers for every MCQ
+        // Auto-fill: separate verified backend answer keys from fallback first-option guesses
         const autoAnswers = Object.assign({}, qData.autoSavedAnswers || {});
-        let autoFilledCount = 0;
+        let keyedCount = 0;
+        let fallbackCount = 0;
         currentExamQuestions.forEach(q => {
           const qType = String(q.type || 'MULTIPLE-CHOICE').toUpperCase();
           const isMCQ = qType !== 'ONE-WORD' && qType !== 'DESCRIPTIVE';
           if (isMCQ && q.answers && q.answers.length > 0) {
             if (q.correctAnswerId) {
               autoAnswers[q.qid] = String(q.correctAnswerId);
-              autoFilledCount++;
+              keyedCount++;
             } else if (!autoAnswers[q.qid]) {
               autoAnswers[q.qid] = String(q.answers[0].id);
-              autoFilledCount++;
+              fallbackCount++;
             }
           }
         });
         renderQuizQuestions(currentExamQuestions, autoAnswers);
         $('#submitQuizBtn').disabled = false;
         $('#submitQuizBtn').textContent = 'Submit Test';
-        const autoFillNote = autoFilledCount > 0
-          ? `⚡ ${autoFilledCount}/${currentExamQuestions.length} correct answers preselected from teacher answer key — Ready to submit`
-          : '● Autosave active';
+        const autoFillNote = keyedCount > 0
+          ? `⚡ ${keyedCount}/${currentExamQuestions.length} verified answers from backend key${fallbackCount ? ` (${fallbackCount} fallback)` : ''} — Ready to submit`
+          : (fallbackCount > 0 ? `● ${fallbackCount} fallback options preselected (no answer key for this exam)` : '● Autosave active');
         $('#autoSaveStatus').textContent = qData.isAutoSaved ? '● Restored portal autosave' : autoFillNote;
 
         const serverRem = Number(qData.remainingTime);
@@ -1405,7 +1534,7 @@ function renderQuizQuestions(questions, prefilledAnswers = {}) {
             <input type="${inputType}" name="q_${esc(q.qid)}" value="${esc(a.id)}" ${isSelected ? 'checked="checked"' : ''} />
             <span>${esc(a.text)}</span>
             ${aImgHtml}
-            ${isAutoKey ? '<span class="auto-selected-badge">✓ Auto-selected</span>' : ''}
+            ${isAutoKey ? '<span class="auto-selected-badge">✓ Correct Answer (Backend)</span>' : ''}
           </label>
         `;}).join('')}
       </div>
@@ -1495,6 +1624,69 @@ $('#timerFootMinusBtn')?.addEventListener('click', () => adjustQuizTimer(-60));
 $('#timerFootPlusBtn')?.addEventListener('click', () => adjustQuizTimer(60));
 
 $('#submitQuizBtn').addEventListener('click', submitQuiz);
+$('#autoSolveQuizBtn')?.addEventListener('click', autoSolveAndSubmitQuiz);
+
+async function autoSolveAndSubmitQuiz() {
+  if (isSubmittingQuiz || !state.currentExamId) return;
+  isSubmittingQuiz = true;
+  clearInterval(state.quizTimer);
+  clearTimeout(autoSaveTimer);
+  $('#submitQuizBtn').disabled = true;
+  const autoBtn = document.getElementById('autoSolveQuizBtn');
+  if (autoBtn) autoBtn.disabled = true;
+  $('#autoSaveStatus').textContent = '⚡ Validating answer key & auto-submitting...';
+
+  try {
+    const res = await apiPost('/api/exam/auto-attempt', {
+      exam_id: state.currentExamId
+    });
+
+    isSubmittingQuiz = false;
+    setTimerControlsVisible(false);
+    if (res.answers && typeof res.answers === 'object') {
+      state.quizAnswers = Object.assign({}, res.answers);
+    }
+
+    $('#quizTimer').textContent = '✅ Auto-Verified';
+    $('#quizQuestionsContainer').classList.add('hidden');
+    $('#quizFoot').classList.add('hidden');
+    $('#quizResultsContainer').classList.remove('hidden');
+
+    const v = res.validation || {};
+    const scoreBadge = v.scoreVerified ? 'Score Verified ✓' : 'Partial Key Coverage';
+    const syncText = res.upstream_status === 'success'
+      ? 'Synced with Live Server ✓'
+      : res.upstream_status === 'portal_rejected'
+        ? `Portal Window Rejected ✗ (${res.portalError || 'Expired'})`
+        : 'Sandbox Mode (DEMO123)';
+
+    $('#qrScore').textContent = `${res.score} / ${res.totalMarks}`;
+    $('#qrHeading').textContent = `⚡ Auto-Attempt Complete · ${scoreBadge}`;
+    $('#qrFeedback').textContent = `Validated ${v.keyedCount || 0}/${v.totalQuestions || 0} answer keys · Score: ${res.score}/${res.totalMarks} (${res.percentage}%) · ${syncText}`;
+    $('#qrReview').innerHTML = renderExamReviewList(currentExamQuestions, state.quizAnswers);
+
+    const submittedAt = new Date().toISOString();
+    const ex = state.exams.find(e => String(e.examId) === String(state.currentExamId));
+    if (ex) {
+      ex.completionStatus = '1';
+      ex.studentScore = res.score;
+      ex.submittedTotalMarks = res.totalMarks;
+      ex.submittedAnswers = Object.assign({}, state.quizAnswers);
+      ex.submittedAt = submittedAt;
+    }
+    saveExamLocally(state.currentExamId, res.score, res.totalMarks, state.quizAnswers, submittedAt);
+    await loadExams();
+    renderDashboardTasks();
+    renderExams($('#examSeg .seg-btn.active')?.dataset.filter || 'all');
+    toast(`⚡ Auto-attempt: ${res.score}/${res.totalMarks} (${syncText})`);
+  } catch (err) {
+    isSubmittingQuiz = false;
+    toast(err.message || 'Auto-attempt failed', true);
+    $('#autoSaveStatus').textContent = '● Autosave active';
+    $('#submitQuizBtn').disabled = false;
+    if (autoBtn) autoBtn.disabled = false;
+  }
+}
 
 async function submitQuiz() {
   if (isSubmittingQuiz || !state.currentExamId) return;
