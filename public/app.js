@@ -894,22 +894,31 @@ function renderAssignments(filter = 'all') {
                 </button>
               </div>
             </div>
-          ` : `
+          ` : (() => {
+            const subFiles = String(a.submitted_file || 'Assignment_Submission.pdf').split(',').map(s => s.trim()).filter(Boolean);
+            return `
             <div class="ass-completed-box">
-              <span class="ass-doc-pill">
-                ✓ Submitted: <b>${esc(a.submitted_file || 'Assignment_Submission.pdf')}</b>
-              </span>
+              <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:6px;">
+                ${subFiles.map(sf => `
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.28);padding:5px 10px;border-radius:8px;">
+                    <span style="font-size:.82rem;word-break:break-all;">✓ <b>${esc(sf)}</b></span>
+                    <button type="button" class="ass-delete-btn" data-id="${a.id}" data-sub-id="${esc(a.subId || '')}" data-file="${esc(sf)}" title="Delete ${esc(sf)}" style="background:rgba(239,68,68,0.16);color:#f87171;border:1px solid rgba(239,68,68,0.4);padding:2px 8px;border-radius:6px;font-size:.74rem;font-weight:700;cursor:pointer;flex-shrink:0;">✕</button>
+                  </div>
+                `).join('')}
+              </div>
               <div style="font-size:.82rem;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px;">
                 <span>📅 Submitted On: ${esc(a.submitted_on || 'Recorded')}</span>
-                <span>⭐ Status: Evaluated & Recorded</span>
+                <span>⭐ Status: ${esc(a.evaluation || 'Submitted & Recorded')}</span>
               </div>
               <div class="ass-btn-row" style="display:flex;gap:8px;flex-wrap:wrap;">
                 <button class="ass-resubmit-btn" data-key="${esc(key)}">
-                  🔄 Replace File
+                  🔄 Replace / Add File
                 </button>
-                <button class="ass-delete-btn" data-id="${a.id}" data-sub-id="${esc(a.subId || '')}" data-file="${esc(a.submitted_file || '')}" style="background:rgba(239,68,68,0.16);color:#f87171;border:1px solid rgba(239,68,68,0.4);padding:6px 12px;border-radius:8px;font-size:.8rem;font-weight:600;cursor:pointer;">
-                  🗑️ Delete
-                </button>
+                ${subFiles.length > 1 ? `
+                  <button class="ass-delete-btn" data-id="${a.id}" data-sub-id="${esc(a.subId || '')}" data-file="" style="background:rgba(239,68,68,0.16);color:#f87171;border:1px solid rgba(239,68,68,0.4);padding:6px 12px;border-radius:8px;font-size:.8rem;font-weight:600;cursor:pointer;">
+                    🗑️ Delete All (${subFiles.length})
+                  </button>
+                ` : ''}
               </div>
               <div class="ass-upload-box hidden" id="assReBox_${esc(key)}" style="margin-top:8px;">
                 <input type="file" id="assFile_${esc(key)}" class="ass-file-input" data-id="${a.id}" data-sub-id="${esc(a.subId || '')}" data-key="${esc(key)}" accept="${acceptAttr}" style="display:none;" />
@@ -918,14 +927,17 @@ function renderAssignments(filter = 'all') {
                   <span class="ass-drop-text" id="assText_${esc(key)}">${selFile ? fileLabelText : 'Choose new file...'}</span>
                 </label>
                 <div class="ass-action-row">
-                  <span class="muted" style="font-size:.78rem;">Replace previous submission</span>
+                  <label style="font-size:.78rem;color:var(--muted);display:flex;align-items:center;gap:5px;cursor:pointer;">
+                    <input type="checkbox" id="assReplaceChk_${esc(key)}" checked /> Replace existing file(s)
+                  </label>
                   <button class="ass-upload-btn" id="assBtn_${esc(key)}" data-id="${a.id}" data-sub-id="${esc(a.subId || '')}" data-key="${esc(key)}" ${selFile ? '' : 'disabled'}>
                     <span>Update Submission</span>
                   </button>
                 </div>
               </div>
             </div>
-          `}
+          `;
+          })()}
         </div>
         <div class="ass-foot">
           <span class="muted" style="font-size:.82rem;">${esc(a.subject_type)} Coursework</span>
@@ -1013,13 +1025,14 @@ function wireAssignmentInteractions() {
           const currentItem = state.assignments.find(a =>
             subId ? (String(a.id) === String(id) && String(a.subId || '') === subId) : (String(a.id) === String(id))
           );
+          const replaceChk = document.getElementById('assReplaceChk_' + key);
           const res = await apiPost('/api/assignment/submit', {
             assignment_id: Number(id),
             sub_id: subId,
             file_name: file.name,
             file_data: reader.result,
             remarks: 'Submitted via student portal',
-            replace_existing: currentItem?.status === 'Completed'
+            replace_existing: replaceChk ? Boolean(replaceChk.checked) : (currentItem?.status === 'Completed')
           });
 
           if (res.ok === false || res.upstream_status === 'portal_rejected') {

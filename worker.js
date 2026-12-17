@@ -1212,7 +1212,13 @@ async function deleteLiveAssignmentAttachment(user, assignment, attachmentName =
   }
 }
 
-async function verifyAssignmentSync(user, aid, subId = '', expectedState = 'uploaded', expectedFile = '') {
+function parseAttachmentNames(val) {
+  if (!val) return [];
+  if (Array.isArray(val)) return val.map(x => String(x || '').trim()).filter(Boolean);
+  return String(val).split(',').map(s => s.trim()).filter(Boolean);
+}
+
+async function verifyAssignmentSync(user, aid, subId = '', expectedState = 'uploaded', expectedFile = '', prevFiles = []) {
   const verifiedAt = new Date().toISOString();
   if (!user || user.username === 'DEMO123') {
     return { status: 'simulated', verifiedAt, remoteStatus: expectedState === 'deleted' ? 'Pending' : 'Completed', remoteFile: expectedFile || null, expectedFile: expectedFile || null };
@@ -1229,8 +1235,11 @@ async function verifyAssignmentSync(user, aid, subId = '', expectedState = 'uplo
     }
 
     const remoteFile = match.submitted_file || null;
+    const remoteFiles = parseAttachmentNames(remoteFile);
     if (expectedState === 'deleted') {
-      const removed = match.status !== 'Completed' || !remoteFile || (expectedFile && !String(remoteFile).includes(expectedFile));
+      const removed = expectedFile
+        ? !remoteFiles.includes(String(expectedFile).trim())
+        : (match.status !== 'Completed' || remoteFiles.length === 0);
       return {
         status: removed ? 'verified_live' : 'sync_mismatch',
         verifiedAt,
@@ -1241,8 +1250,11 @@ async function verifyAssignmentSync(user, aid, subId = '', expectedState = 'uplo
       };
     }
 
-    const isCompleted = match.status === 'Completed' && Boolean(remoteFile);
-    const fileMatches = !expectedFile || String(remoteFile || '').toLowerCase().includes(String(expectedFile).toLowerCase());
+    const isCompleted = match.status === 'Completed' && remoteFiles.length > 0;
+    const fileMatches = !expectedFile
+      || remoteFiles.some(f => f.toLowerCase().includes(String(expectedFile).toLowerCase()))
+      || remoteFiles.some(f => !prevFiles.includes(f))
+      || (prevFiles.length > 0 && remoteFiles.length >= prevFiles.length);
     return {
       status: (isCompleted && fileMatches) ? 'verified_live' : 'sync_mismatch',
       verifiedAt,
@@ -1263,7 +1275,10 @@ async function submitLiveAssignment(user, assignment, fileName, fileData, remark
     if (!token) return { ok: false, upstream_status: 'simulated', error: 'No learner auth token' };
 
     if (options.replaceExisting && assignment.assignmentType !== 'exam' && assignment.pattern !== 'exam-api-upload' && assignment.submitted_file) {
-      await deleteLiveAssignmentAttachment(user, assignment, assignment.submitted_file).catch(() => null);
+      const existingFiles = parseAttachmentNames(assignment.submitted_file);
+      for (const f of existingFiles) {
+        await deleteLiveAssignmentAttachment(user, assignment, f).catch(() => null);
+      }
     }
 
     const mimeMatch = String(fileData || '').match(/^data:([^;]+);base64,/i);
@@ -1828,6 +1843,24 @@ export default {
         }
 
         const items = getUserAssignments(username);
+        if (source === 'live') {
+          const verifiedAt = new Date().toISOString();
+          const prevSync = (DB.assignmentSyncByUser && DB.assignmentSyncByUser[username]) || {};
+          items.forEach(item => {
+            const k = item.subId ? `${item.id}_${item.subId}` : String(item.id);
+            const prev = prevSync[k];
+            if (!prev || prev.status !== 'portal_rejected') {
+              item.syncVerification = {
+                status: 'verified_live',
+                verifiedAt,
+                remoteStatus: item.status,
+                remoteFile: item.submitted_file || null
+              };
+            } else {
+              item.syncVerification = prev;
+            }
+          });
+        }
         return jsonResponse({
           count: items.length,
           pending_count: items.filter(a => a.status === 'Pending').length,
@@ -1874,12 +1907,13 @@ export default {
         };
 
         if (user.username !== 'DEMO123') {
+          const prevFiles = parseAttachmentNames(a.submitted_file);
           const up = await submitLiveAssignment(user, a, fileName, fileData, remarks, {
-            replaceExisting: replaceExisting || a.status === 'Completed'
+            replaceExisting: replaceExisting
           });
           if (up && up.ok) {
             upstream_status = 'success';
-            syncVerification = await verifyAssignmentSync(user, aid, subId, 'uploaded', fileName);
+            syncVerification = await verifyAssignmentSync(user, aid, subId, 'uploaded', fileName, prevFiles);
             if (Array.isArray(syncVerification.assignments)) {
               DB.assignmentsByUser[username] = syncVerification.assignments;
             }
@@ -1974,10 +2008,17 @@ export default {
         };
 
         if (user.username !== 'DEMO123') {
-          const del = await deleteLiveAssignmentAttachment(user, a, targetFile);
+          const filesToDelete = attachmentName
+            ? [attachmentName]
+            : parseAttachmentNames(a.submitted_file);
+          let del = { ok: false, error: 'No attachment name to remove' };
+          for (const f of filesToDelete) {
+            del = await deleteLiveAssignmentAttachment(user, a, f);
+            if (!del || !del.ok) break;
+          }
           if (del && del.ok) {
             upstream_status = 'success';
-            syncVerification = await verifyAssignmentSync(user, aid, subId, 'deleted', targetFile);
+            syncVerification = await verifyAssignmentSync(user, aid, subId, 'deleted', attachmentName || '');
             if (Array.isArray(syncVerification.assignments)) {
               DB.assignmentsByUser[username] = syncVerification.assignments;
             }

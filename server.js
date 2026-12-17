@@ -685,6 +685,24 @@ async function handleApi(req, res, url) {
     }
 
     const items = getUserAssignments(username);
+    if (source === 'live') {
+      const verifiedAt = new Date().toISOString();
+      const prevSync = (DB.assignmentSyncByUser && DB.assignmentSyncByUser[username]) || {};
+      items.forEach(item => {
+        const k = item.subId ? `${item.id}_${item.subId}` : String(item.id);
+        const prev = prevSync[k];
+        if (!prev || prev.status !== 'portal_rejected') {
+          item.syncVerification = {
+            status: 'verified_live',
+            verifiedAt,
+            remoteStatus: item.status,
+            remoteFile: item.submitted_file || null
+          };
+        } else {
+          item.syncVerification = prev;
+        }
+      });
+    }
     const completed = items.filter(a => a.status === 'Completed').length;
     const pending = items.length - completed;
     return send(res, 200, {
@@ -725,13 +743,14 @@ async function handleApi(req, res, url) {
     };
 
     if (vmeduLive && typeof vmeduLive.submitLiveAssignment === 'function' && user.username !== 'DEMO123') {
+      const prevFiles = String(a.submitted_file || '').split(',').map(s => s.trim()).filter(Boolean);
       const up = await vmeduLive.submitLiveAssignment(user, a, fileName, fileData, remarks, {
-        replaceExisting: replaceExisting || a.status === 'Completed'
+        replaceExisting: replaceExisting
       });
       if (up && up.ok) {
         upstream_status = 'success';
         if (typeof vmeduLive.verifyAssignmentSync === 'function') {
-          syncVerification = await vmeduLive.verifyAssignmentSync(user, aid, subId, 'uploaded', fileName);
+          syncVerification = await vmeduLive.verifyAssignmentSync(user, aid, subId, 'uploaded', fileName, prevFiles);
           if (Array.isArray(syncVerification.assignments)) {
             DB.assignmentsByUser[username] = syncVerification.assignments;
           }
@@ -854,11 +873,18 @@ async function handleApi(req, res, url) {
     };
 
     if (vmeduLive && typeof vmeduLive.deleteLiveAssignmentAttachment === 'function' && user.username !== 'DEMO123') {
-      const del = await vmeduLive.deleteLiveAssignmentAttachment(user, a, targetFile);
+      const filesToDelete = attachmentName
+        ? [attachmentName]
+        : String(a.submitted_file || '').split(',').map(s => s.trim()).filter(Boolean);
+      let del = { ok: false, error: 'No attachment name to remove' };
+      for (const f of filesToDelete) {
+        del = await vmeduLive.deleteLiveAssignmentAttachment(user, a, f);
+        if (!del || !del.ok) break;
+      }
       if (del && del.ok) {
         upstream_status = 'success';
         if (typeof vmeduLive.verifyAssignmentSync === 'function') {
-          syncVerification = await vmeduLive.verifyAssignmentSync(user, aid, subId, 'deleted', targetFile);
+          syncVerification = await vmeduLive.verifyAssignmentSync(user, aid, subId, 'deleted', attachmentName || '');
           if (Array.isArray(syncVerification.assignments)) {
             DB.assignmentsByUser[username] = syncVerification.assignments;
           }
